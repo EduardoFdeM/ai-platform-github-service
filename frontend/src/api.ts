@@ -1,4 +1,4 @@
-// Contratos espelham as respostas reais do Django em apps/github_sync/views.py.
+// Contratos espelham as respostas reais dos microsserviços em services/*.
 
 export interface HealthStatus {
   status: 'healthy' | 'unhealthy'
@@ -205,9 +205,31 @@ export interface PlatformProjectPage {
 // During local development Vite runs on a different port from Django. The API
 // proxy covers fetch calls, but a browser navigation to /docs would otherwise
 // remain on Vite and return 404. Point documentation links to Django directly.
-const viteEnv = import.meta.env ?? { DEV: false, VITE_API_TARGET: undefined }
+type ViteEnvShape = {
+  DEV?: boolean
+  VITE_API_TARGET?: string
+  VITE_AUTH_SERVICE_URL?: string
+  VITE_SYNC_SERVICE_URL?: string
+  VITE_INTELLIGENCE_SERVICE_URL?: string
+}
 
-export const apiOrigin = viteEnv.VITE_API_TARGET || (
+const viteEnv = (import.meta.env ?? { DEV: false }) as ViteEnvShape
+
+function normalizeBaseUrl(value?: string): string {
+  return (value ?? '').trim().replace(/\/+$/, '')
+}
+
+export const serviceOrigins = {
+  auth: normalizeBaseUrl(viteEnv.VITE_AUTH_SERVICE_URL),
+  sync: normalizeBaseUrl(viteEnv.VITE_SYNC_SERVICE_URL),
+  intelligence: normalizeBaseUrl(viteEnv.VITE_INTELLIGENCE_SERVICE_URL),
+}
+
+export const authUrl = (path: string): string => `${serviceOrigins.auth}${path}`
+export const syncUrl = (path: string): string => `${serviceOrigins.sync}${path}`
+export const intelligenceUrl = (path: string): string => `${serviceOrigins.intelligence}${path}`
+
+export const apiOrigin = serviceOrigins.sync || normalizeBaseUrl(viteEnv.VITE_API_TARGET) || (
   viteEnv.DEV
     ? 'http://localhost:8000'
     : (typeof window === 'undefined' ? '' : window.location.origin)
@@ -264,73 +286,73 @@ export const api = {
   },
 
   platformRegister: (payload: { email: string; display_name: string; password: string }) =>
-    getJson<{ message: string }>('/api/v1/platform/auth/register', {
+    getJson<{ message: string }>(authUrl('/api/v1/platform/auth/register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }, false),
 
   platformLogin: (email: string, password: string) => {
-    return getJson<PlatformLoginResult>('/api/v1/platform/auth/token', {
+    return getJson<PlatformLoginResult>(authUrl('/api/v1/platform/auth/token'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
     }, false)
   },
 
-  platformMe: () => getJson<PlatformUser>('/api/v1/platform/auth/me'),
+  platformMe: () => getJson<PlatformUser>(authUrl('/api/v1/platform/auth/me')),
 
-  platformProjects: () => getJson<PlatformProjectPage>('/api/v1/platform/projects?limit=100&offset=0'),
+  platformProjects: () => getJson<PlatformProjectPage>(authUrl('/api/v1/platform/projects?limit=100&offset=0')),
 
   createPlatformProject: (payload: { name: string; description: string }) =>
-    getJson<PlatformProject>('/api/v1/platform/projects', {
+    getJson<PlatformProject>(authUrl('/api/v1/platform/projects'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
   deletePlatformProject: (projectId: string) =>
-    request<Record<string, never>>(`/api/v1/platform/projects/${encodeURIComponent(projectId)}`, {
+    request<Record<string, never>>(authUrl(`/api/v1/platform/projects/${encodeURIComponent(projectId)}`), {
       method: 'DELETE',
     }),
 
-  health: () => request<HealthStatus>('/api/v1/health', undefined, false),
-  modulesHealth: () => getJson<ModulesHealthReport>('/api/v1/health/modules', undefined, false),
-  connectivity: () => request<ConnectivityStatus>('/api/v1/health/github-connectivity', undefined, false),
+  health: () => request<HealthStatus>(syncUrl('/api/v1/health'), undefined, false),
+  modulesHealth: () => getJson<ModulesHealthReport>(authUrl('/api/v1/health/modules'), undefined, false),
+  connectivity: () => request<ConnectivityStatus>(syncUrl('/api/v1/health/github-connectivity'), undefined, false),
 
   handshake: (token: string) =>
-    request<HandshakeResult>('/api/v1/github/handshake', {
+    request<HandshakeResult>(syncUrl('/api/v1/github/handshake'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     }),
 
   repositories: (projectId?: string) =>
-    getJson<Repository[]>(projectId
+    getJson<Repository[]>(syncUrl(projectId
       ? `/api/v1/repositories?project_id=${encodeURIComponent(projectId)}`
-      : '/api/v1/repositories'),
+      : '/api/v1/repositories')),
 
   commits: (repositoryId: number) =>
-    getJson<Paginated<Commit>>(`/api/v1/commits?repository_id=${repositoryId}&page_size=20`),
+    getJson<Paginated<Commit>>(syncUrl(`/api/v1/commits?repository_id=${repositoryId}&page_size=20`)),
 
   branches: (repositoryId: number) =>
-    getJson<Paginated<Branch>>(`/api/v1/branches?repository_id=${repositoryId}`),
+    getJson<Paginated<Branch>>(syncUrl(`/api/v1/branches?repository_id=${repositoryId}`)),
 
   pullRequests: (repositoryId: number) =>
-    getJson<Paginated<PullRequest>>(`/api/v1/pull-requests?repository_id=${repositoryId}`),
+    getJson<Paginated<PullRequest>>(syncUrl(`/api/v1/pull-requests?repository_id=${repositoryId}`)),
 
-  flow: (repositoryId: number) => getJson<FlowMetrics>(`/api/v1/metrics/flow?repository_id=${repositoryId}`),
+  flow: (repositoryId: number) => getJson<FlowMetrics>(syncUrl(`/api/v1/metrics/flow?repository_id=${repositoryId}`)),
 
   insights: (repositoryId: number, days = 30) =>
-    getJson<RepositoryIntelligence>(`/api/v1/repositories/${repositoryId}/insights?days=${days}`),
+    getJson<RepositoryIntelligence>(intelligenceUrl(`/api/v1/repositories/${repositoryId}/insights?days=${days}`)),
 
   deliveries: (repositoryId: number) =>
-    getJson<Delivery[]>(`/api/v1/webhooks/deliveries?repository_id=${repositoryId}`),
+    getJson<Delivery[]>(syncUrl(`/api/v1/webhooks/deliveries?repository_id=${repositoryId}`)),
 
   // O endpoint de webhook é autenticado por HMAC, não pela sessão da plataforma.
   // Uma assinatura inválida não pode encerrar o login do usuário no Módulo 1.
   sendWebhook: (body: string, headers: Record<string, string>) =>
-    request<WebhookResponse>('/webhooks/github', {
+    request<WebhookResponse>(syncUrl('/webhooks/github'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body,
@@ -338,7 +360,7 @@ export const api = {
 
   syncRepository: (repositoryId: number, token?: string) =>
     request<{ status: string; repository: string; commits_synced: number }>(
-      `/api/v1/repositories/${repositoryId}/sync`,
+      syncUrl(`/api/v1/repositories/${repositoryId}/sync`),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -349,14 +371,14 @@ export const api = {
     ),
 
   createRepository: (params: { project_id?: string; url?: string; owner?: string; name?: string; token?: string; webhook_secret: string }) =>
-    request<Repository>('/api/v1/repositories', {
+    request<Repository>(syncUrl('/api/v1/repositories'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     }, true, false),
 
   deleteRepository: (repositoryId: number) =>
-    request<void>(`/api/v1/repositories/${repositoryId}`, { method: 'DELETE' }),
+    request<void>(syncUrl(`/api/v1/repositories/${repositoryId}`), { method: 'DELETE' }),
 }
 
 
