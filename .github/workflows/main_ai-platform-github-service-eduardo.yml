@@ -1,4 +1,4 @@
-name: CI/CD Pipeline - Modulo 2 GitHub Sync
+name: CI/CD Pipeline - Modulo 2 Microsservicos
 
 on:
   push:
@@ -13,125 +13,229 @@ permissions:
   contents: read
 
 jobs:
-  quality:
-    name: 1. Linting, 2. Testes e 3. Dependencias
+  quality-backend:
+    name: "Backend · ${{ matrix.service }}"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth-projects-service
+            app_dir: auth_service
+            tests_dir: auth_service/tests
+          - service: github-sync-service
+            app_dir: github_sync
+            tests_dir: github_sync/tests
+          - service: intelligence-service
+            app_dir: intelligence_api
+            tests_dir: intelligence_api/tests
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python version
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: |
+            services/${{ matrix.service }}/requirements.txt
+            services/${{ matrix.service }}/requirements-dev.txt
 
-      - name: Set up Node.js version
+      - name: Instalar dependencias (${{ matrix.service }})
+        working-directory: services/${{ matrix.service }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Ruff lint
+        working-directory: services/${{ matrix.service }}
+        run: ruff check .
+
+      - name: Pytest com cobertura
+        working-directory: services/${{ matrix.service }}
+        run: coverage run -m pytest
+        env:
+          CELERY_TASK_ALWAYS_EAGER: "true"
+          CREDENTIAL_MASTER_KEY: "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+
+      - name: Validar cobertura minima (80%)
+        working-directory: services/${{ matrix.service }}
+        run: coverage report --fail-under=80
+
+      - name: Validar contrato OpenAPI
+        working-directory: services/${{ matrix.service }}
+        run: python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi-${{ matrix.service }}.yaml
+
+      - name: Validar migracoes versionadas
+        working-directory: services/${{ matrix.service }}
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Analise de seguranca (Bandit)
+        working-directory: services/${{ matrix.service }}
+        run: bandit -q -r ${{ matrix.app_dir }} -x ${{ matrix.tests_dir }}
+
+      - name: Auditoria de dependencias (Pip-Audit)
+        working-directory: services/${{ matrix.service }}
+        run: pip-audit -r requirements.txt
+
+      - name: Upload artifact (${{ matrix.service }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.service }}
+          path: |
+            services/${{ matrix.service }}
+            !services/${{ matrix.service }}/**/__pycache__/
+            !services/${{ matrix.service }}/*.sqlite3
+            !services/${{ matrix.service }}/.coverage
+            !services/${{ matrix.service }}/.pytest_cache/
+
+  quality-frontend:
+    name: "Frontend · React SPA"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Instalar dependencias completas
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-
-      - name: 1. Linting (Ruff)
-        run: ruff check .
-
-      - name: 1.1. Frontend lint e build
+      - name: Lint, test e build da SPA
+        env:
+          VITE_AUTH_SERVICE_URL: ${{ vars.VITE_AUTH_SERVICE_URL }}
+          VITE_SYNC_SERVICE_URL: ${{ vars.VITE_SYNC_SERVICE_URL }}
+          VITE_INTELLIGENCE_SERVICE_URL: ${{ vars.VITE_INTELLIGENCE_SERVICE_URL }}
         run: |
           npm ci --prefix frontend
           npm run lint --prefix frontend
           npm run test --prefix frontend
           npm run build --prefix frontend
 
-      - name: 2. Testes Automaticos (Pytest com Coverage)
-        run: coverage run -m pytest
-        env:
-          CELERY_TASK_ALWAYS_EAGER: "true"
-          CREDENTIAL_MASTER_KEY: "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
-
-      - name: Validar contrato OpenAPI
-        run: python manage.py spectacular --validate --fail-on-warn --file /tmp/openapi.yaml
-
-      - name: Validar migracoes versionadas
-        run: python manage.py makemigrations --check --dry-run
-
-      - name: Relatorio de Cobertura
-        run: coverage report --fail-under=80
-
-      - name: Analise estatica de seguranca (Bandit)
-        run: bandit -q -r apps -x apps/github_sync/tests
-
-      - name: 3. Verificacao de Vulnerabilidades (Pip-Audit)
-        run: pip-audit -r requirements.txt
-
-      - name: Upload artifact for deployment jobs
+      - name: Upload frontend dist
         uses: actions/upload-artifact@v4
         with:
-          name: python-app
-          path: |
-            .
-            !antenv/
-            !.git/
-            !.github/
+          name: frontend-dist
+          path: frontend/dist
 
-  deploy:
-    name: 4. Publicacao Automatica (Azure)
+  validate-compose:
+    name: "Infra · Validar Docker Compose"
     runs-on: ubuntu-latest
-    needs: quality
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose.yaml
+        run: docker compose -f compose.yaml config -q
+
+  deploy-auth-service:
+    name: "Deploy · auth-projects-service (Azure)"
+    runs-on: ubuntu-latest
+    needs: [quality-backend, validate-compose]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AZURE_WEBAPP_AUTH_NAME != ''
     permissions:
       id-token: write
       contents: read
-
     steps:
-      - name: Download artifact from build job
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: python-app
-
-      - name: Login to Azure
-        uses: azure/login@v2
+          name: auth-projects-service
+          path: deploy-pkg
+      - uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_8DBDBDB9A0224ADC985AC9873E71D262 }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_480DF30E424148BD9D1D915CCF8E52B1 }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_4B1F281B21EC400384C9CB910D07933F }}
-
-      - name: 'Deploy to Azure Web App'
-        uses: azure/webapps-deploy@v3
-        id: deploy-to-webapp
+      - uses: azure/webapps-deploy@v3
+        id: deploy
         with:
-          app-name: 'ai-platform-github-service-eduardo'
+          app-name: ${{ vars.AZURE_WEBAPP_AUTH_NAME }}
           slot-name: 'Production'
-
-      - name: Configurar inicialização e migrations
+          package: deploy-pkg
+      - name: Configurar startup e validar health
         run: |
-          WEBAPP_ID=$(az resource list \
-            --name 'ai-platform-github-service-eduardo' \
-            --resource-type 'Microsoft.Web/sites' \
-            --query '[0].id' \
-            --output tsv)
-          if [ -z "$WEBAPP_ID" ]; then
-            echo "::error::Aplicação Azure ai-platform-github-service-eduardo não encontrada na assinatura autenticada."
-            exit 1
-          fi
+          WEBAPP_ID=$(az resource list --name "${{ vars.AZURE_WEBAPP_AUTH_NAME }}" --resource-type 'Microsoft.Web/sites' --query '[0].id' --output tsv)
           az webapp config set --ids "$WEBAPP_ID" --startup-file 'bash startup.sh'
+          curl --fail --show-error --silent --retry 12 --retry-delay 10 --retry-all-errors "${{ steps.deploy.outputs.webapp-url }}/api/v1/health"
+          curl --fail --show-error --silent --retry 3 --retry-delay 5 --retry-all-errors "${{ steps.deploy.outputs.webapp-url }}/api/schema/?format=json" --output /dev/null
 
-      - name: Smoke test do health publicado
+  deploy-sync-service:
+    name: "Deploy · github-sync-service (Azure)"
+    runs-on: ubuntu-latest
+    needs: [quality-backend, validate-compose]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AZURE_WEBAPP_SYNC_NAME != ''
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: github-sync-service
+          path: deploy-pkg
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_8DBDBDB9A0224ADC985AC9873E71D262 }}
+          tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_480DF30E424148BD9D1D915CCF8E52B1 }}
+          subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_4B1F281B21EC400384C9CB910D07933F }}
+      - uses: azure/webapps-deploy@v3
+        id: deploy
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_SYNC_NAME }}
+          slot-name: 'Production'
+          package: deploy-pkg
+      - name: Configurar startup e validar health
         run: |
-          curl --fail --show-error --silent \
-            --retry 12 --retry-delay 10 --retry-all-errors \
-            '${{ steps.deploy-to-webapp.outputs.webapp-url }}/api/v1/health'
+          WEBAPP_ID=$(az resource list --name "${{ vars.AZURE_WEBAPP_SYNC_NAME }}" --resource-type 'Microsoft.Web/sites' --query '[0].id' --output tsv)
+          az webapp config set --ids "$WEBAPP_ID" --startup-file 'bash startup.sh'
+          curl --fail --show-error --silent --retry 12 --retry-delay 10 --retry-all-errors "${{ steps.deploy.outputs.webapp-url }}/api/v1/health"
+          curl --fail --show-error --silent --retry 3 --retry-delay 5 --retry-all-errors "${{ steps.deploy.outputs.webapp-url }}/api/schema/?format=json" --output /dev/null
 
-      - name: Smoke test do contrato publicado
+  deploy-intelligence-service:
+    name: "Deploy · intelligence-service (Azure)"
+    runs-on: ubuntu-latest
+    needs: [quality-backend, validate-compose]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AZURE_WEBAPP_INTELLIGENCE_NAME != ''
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intelligence-service
+          path: deploy-pkg
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_8DBDBDB9A0224ADC985AC9873E71D262 }}
+          tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_480DF30E424148BD9D1D915CCF8E52B1 }}
+          subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_4B1F281B21EC400384C9CB910D07933F }}
+      - uses: azure/webapps-deploy@v3
+        id: deploy
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_INTELLIGENCE_NAME }}
+          slot-name: 'Production'
+          package: deploy-pkg
+      - name: Configurar startup e validar health
         run: |
-          curl --fail --show-error --silent \
-            --retry 3 --retry-delay 5 --retry-all-errors \
-            '${{ steps.deploy-to-webapp.outputs.webapp-url }}/api/schema/?format=json' \
-            --output /dev/null
+          WEBAPP_ID=$(az resource list --name "${{ vars.AZURE_WEBAPP_INTELLIGENCE_NAME }}" --resource-type 'Microsoft.Web/sites' --query '[0].id' --output tsv)
+          az webapp config set --ids "$WEBAPP_ID" --startup-file 'bash startup.sh'
+          curl --fail --show-error --silent --retry 12 --retry-delay 10 --retry-all-errors "${{ steps.deploy.outputs.webapp-url }}/api/v1/health"
+          curl --fail --show-error --silent --retry 3 --retry-delay 5 --retry-all-errors "${{ steps.deploy.outputs.webapp-url }}/api/schema/?format=json" --output /dev/null
+
+  deploy-frontend:
+    name: "Deploy · Frontend SPA (Azure Static Web Apps)"
+    runs-on: ubuntu-latest
+    needs: [quality-frontend, validate-compose]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.AZURE_STATIC_WEB_APPS_API_TOKEN != ''
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          action: "upload"
+          app_location: "frontend"
+          output_location: "dist"
+        env:
+          VITE_AUTH_SERVICE_URL: ${{ vars.VITE_AUTH_SERVICE_URL }}
+          VITE_SYNC_SERVICE_URL: ${{ vars.VITE_SYNC_SERVICE_URL }}
+          VITE_INTELLIGENCE_SERVICE_URL: ${{ vars.VITE_INTELLIGENCE_SERVICE_URL }}

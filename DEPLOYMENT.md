@@ -1,88 +1,72 @@
-# Deployment
+# Guia de Deploy em Microsserviços (Azure & Docker Compose)
 
-## Pre-requisitos
+O Módulo 2 foi decomposto em **4 unidades independentes de deploy** (cada backend com seu próprio banco de dados e `Dockerfile`):
 
-- Docker 24+ com Compose v2
-- PostgreSQL 16+ e Redis 7+ no ambiente gerenciado
-- Secret manager capaz de injetar as variaveis de ambiente
+1. `services/auth-projects-service` (porta `8001`): Proxy federado do Módulo 1, tokens de fallback HS256, coordenação de projetos e saúde agregada (`GET /api/v1/health/modules`).
+2. `services/github-sync-service` (porta `8002` + Celery worker): Handshake GitHub, criptografia AES-256-GCM, ingestão incremental, webhooks HMAC e API REST de fatos Git.
+3. `services/intelligence-service` (porta `8003`): Análise de clareza de commits, detecção de gargalos, snapshot em banco próprio e recomendações Gemini AI.
+4. `frontend` (porta `3000` / Static Web App): SPA React 19 + Vite roteando chamadas para os 3 microsserviços (`VITE_AUTH_SERVICE_URL`, `VITE_SYNC_SERVICE_URL`, `VITE_INTELLIGENCE_SERVICE_URL`) ou gateway único.
 
-## Variáveis obrigatórias
+---
 
-Use `.env.example` como referência. Em produção, defina `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD`,
-`CREDENTIAL_MASTER_KEY` e `MODULE1_AUTH_REQUIRED=true` no secret manager. Nunca versione `.env`.
-
-O contrato autenticado usa os valores confirmados no ambiente do Módulo 1:
-
-- `MODULE1_JWT_ISSUER=https://mod1-auth.whitemeadow-deba1090.brazilsouth.azurecontainerapps.io` (sem barra final);
-- `MODULE1_JWT_AUDIENCE=engenharia-software-api`;
-- `MODULE1_JWKS_URL=https://mod1-auth.whitemeadow-deba1090.brazilsouth.azurecontainerapps.io/.well-known/jwks.json`;
-- `MODULE1_AUTH_BASE_URL` e `MODULE1_PROJECTS_BASE_URL` conforme `.env.example`;
-- `MODULE1_HTTP_CONNECT_TIMEOUT=5` e `MODULE1_HTTP_READ_TIMEOUT=45`: falhas de conexão encerram rápido, enquanto o cold start acadêmico ainda possui janela de leitura suficiente;
-- `MODULE1_JWKS_TIMEOUT=15` e `MODULE1_JWKS_CACHE_SECONDS=300` para limitar e amortizar a descoberta de chaves;
-- `PLATFORM_AUTH_THROTTLE_RATE=20/minute` para limitar tentativas anônimas de cadastro e login;
-- `ALLOWED_HOSTS` contendo o hostname público exato.
-
-Não reative o antigo `X-Module-API-Key`: as rotas de negócio exigem o Bearer do Módulo 1 e filtram dados
-por `sub` e `project_id`. Apenas health, documentação e o receptor HMAC do GitHub permanecem públicos.
-
-Defina também `GITHUB_REQUIRED_SCOPES` conforme o tipo de repositório. `AI_INSIGHTS_ENABLED` deve permanecer `false` salvo se URL, chave, modelo, privacidade e custo do provedor tiverem sido aprovados; o modo determinístico funciona sem IA externa.
-
-## Subida local
+## Execução Local com Docker Compose + Gateway
 
 ```bash
 cp .env.example .env
-# Substitua todos os valores `replace-*`.
-docker compose up --build -d
-docker compose exec app python manage.py createsuperuser
+docker compose up --build
 ```
 
-## Banco e processos
+- **Gateway Nginx (entrada unificada):** `http://localhost:8000`
+- **Frontend SPA direto:** `http://localhost:3000`
+- **Auth & Projects Service:** `http://localhost:8001/docs/`
+- **GitHub Sync Service:** `http://localhost:8002/docs/`
+- **Intelligence Service:** `http://localhost:8003/docs/`
+
+---
+
+## Deploy na Azure (4 Serviços Independentes)
+
+### 1. Provisionar os 3 Backends (Azure App Service · Python 3.12) + 1 Frontend (Azure Static Web App)
+
+No mesmo Resource Group do módulo:
 
 ```bash
-docker compose exec app python manage.py migrate
-docker compose exec app python manage.py check --deploy
-docker compose logs -f app worker
+RG="<seu-resource-group>"
+PLAN="<seu-app-service-plan>"
+
+az webapp create --resource-group "$RG" --plan "$PLAN" --name m2-auth-service-eduardo --runtime "PYTHON:3.12"
+az webapp create --resource-group "$RG" --plan "$PLAN" --name m2-github-sync-eduardo --runtime "PYTHON:3.12"
+az webapp create --resource-group "$RG" --plan "$PLAN" --name m2-intelligence-eduardo --runtime "PYTHON:3.12"
+az staticwebapp create --resource-group "$RG" --name m2-frontend-eduardo --location brazilsouth
 ```
 
-O PostgreSQL aplica usuario e senha somente na primeira criacao do volume. Se essas variaveis forem alteradas depois,
-atualize a credencial no banco ou recrie explicitamente o volume local quando nao houver dados a preservar.
+### 2. Variáveis Obrigatórias por Microsserviço
 
-API e worker devem executar a mesma imagem. O encerramento gracioso do worker usa janela de quinze segundos definida no Compose.
+Todos os 3 backends devem compartilhar o mesmo `FALLBACK_SIGNING_SECRET`, o mesmo `CORS_ALLOWED_ORIGINS` (incluindo a URL pública do `frontend`), `ALLOWED_HOSTS`, `MODULE1_JWKS_URL`, `MODULE1_JWT_ISSUER` e `MODULE1_JWT_AUDIENCE`.
 
-## Critério de saúde
+- **auth-projects-service**:
+  - `SYNC_SERVICE_URL=https://<m2-github-sync>.azurewebsites.net`
+  - `INTELLIGENCE_SERVICE_URL=https://<m2-intelligence>.azurewebsites.net`
+  - `MODULE1_AUTH_BASE_URL`, `MODULE1_PROJECTS_BASE_URL`
+- **github-sync-service**:
+  - `CREDENTIAL_MASTER_KEY` (AES-256 base64 de 32 bytes)
+  - `GITHUB_DEFAULT_TOKEN` (opcional para cota de 5.000 req/h)
+  - `CELERY_TASK_ALWAYS_EAGER=true` (se rodar sem Redis dedicado na Azure) ou `REDIS_URL`
+  - `MODULE6_NOTIFICATIONS_ENABLED`, `MODULE6_NOTIFICATIONS_URL`, `MODULE6_INTEGRATION_KEY`
+- **intelligence-service**:
+  - `SYNC_SERVICE_URL=https://<m2-github-sync>.azurewebsites.net`
+  - `AI_INSIGHTS_ENABLED`, `AI_PROVIDER_URL`, `AI_PROVIDER_API_KEY`, `AI_PROVIDER_MODEL`
 
-- `/api/v1/health` é liveness e verifica banco.
-- `/api/v1/health/readiness` é o gate de tráfego e verifica banco, Redis, worker Celery e chave criptográfica.
-- `/api/v1/health/github-connectivity` é diagnóstico externo e não deve reiniciar a aplicação quando o GitHub estiver indisponível.
+### 3. Variáveis & Secret no GitHub Actions
 
-O Compose inclui healthchecks de PostgreSQL, Redis, app e worker. Em ambiente remoto, só encaminhe tráfego após readiness HTTP 200.
+Em **Settings -> Secrets and variables -> Actions**:
 
-## Migração e smoke pós-deploy
-
-1. Execute `python manage.py migrate` com a mesma versão da aplicação.
-2. Confirme `/api/v1/health/readiness`.
-3. Confirme `/api/schema/?format=json` e `/docs/`.
-4. Cadastre/acesse uma conta pelo proxy `/api/v1/platform/auth/...` e crie/selecione um projeto.
-5. Confirme que uma chamada sem Bearer recebe 401 e que o usuário não enxerga projetos/repositórios de outra conta.
-6. Faça handshake com um PAT de teste e verifique escopos sem registrar o token.
-7. Cadastre e sincronize um repositório controlado com o `project_id` selecionado.
-8. Envie um webhook assinado e aguarde `processed` em `/api/v1/webhooks/deliveries`.
-9. Consulte conteúdo, diff e insights do repositório de teste.
-
-### Repositórios anteriores à identidade do Módulo 1
-
-A migração preserva repositórios antigos com `platform_user_id` e `project_id` vazios porque não existe uma associação segura que possa ser inferida automaticamente. Com `MODULE1_AUTH_REQUIRED=true`, esses registros ficam intencionalmente invisíveis. Em ambiente acadêmico novo, reconecte o repositório após login e seleção do projeto. Se houver dados reais a preservar, faça a associação manual somente depois de confirmar os UUIDs do proprietário e do projeto no Módulo 1.
-
-O MVP trata `github_id` como identidade global do repositório e permite uma única conexão por repositório GitHub. Vários usuários não podem cadastrar separadamente o mesmo repositório; acesso compartilhado depende do contrato futuro de equipes/RBAC do Módulo 1.
-
-## Publicação Azure
-
-O workflow atual publica no App Service `ai-platform-github-service-eduardo` somente depois de toda a qualidade passar.
-O App Service precisa existir previamente e o federated identity usado pelos três secrets OIDC do workflow deve ter acesso
-ao recurso. O workflow não cria infraestrutura nem escolhe plano de cobrança.
-
-Antes do push, confirme no Azure o resource group, plano, aplicação, PostgreSQL/Redis e variáveis. Depois do push,
-o job de deploy precisa terminar com smoke HTTP 200. Um hostname em `NXDOMAIN` significa que a aplicação não está
-provisionada; não divulgue a URL nessa situação.
-
-O workflow executa lint, testes backend/frontend, cobertura mínima, OpenAPI, Bandit, auditoria de dependências e um smoke de health após o deploy. O smoke do GitHub Actions e os testes locais são evidências diferentes; não declare produção apenas com execução local.
+- **Variables**:
+  - `AZURE_WEBAPP_AUTH_NAME`
+  - `AZURE_WEBAPP_SYNC_NAME`
+  - `AZURE_WEBAPP_INTELLIGENCE_NAME`
+  - `VITE_AUTH_SERVICE_URL` (`https://<m2-auth-service>.azurewebsites.net`)
+  - `VITE_SYNC_SERVICE_URL` (`https://<m2-github-sync>.azurewebsites.net`)
+  - `VITE_INTELLIGENCE_SERVICE_URL` (`https://<m2-intelligence>.azurewebsites.net`)
+- **Secret**:
+  - `AZURE_STATIC_WEB_APPS_API_TOKEN` (além das credenciais OIDC `AZUREAPPSERVICE_*` já configuradas).

@@ -1,7 +1,15 @@
 version: 2
 updates:
   - package-ecosystem: "pip"
-    directory: "/"
+    directory: "/services/auth-projects-service"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "pip"
+    directory: "/services/github-sync-service"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "pip"
+    directory: "/services/intelligence-service"
     schedule:
       interval: "weekly"
   - package-ecosystem: "npm"
